@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
+	"flag"
 	"fmt"
 	"image"
 	"image/color"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -148,40 +151,22 @@ func onStartPressed(
 	inputDirEntry, outputDirEntry, widthEntry, heightEntry *widget.Entry,
 	cancelFn *context.CancelFunc,
 ) {
-	inPath := filepath.Clean(strings.TrimSpace(inputDirEntry.Text))
-	outPath := filepath.Clean(strings.TrimSpace(outputDirEntry.Text))
-
-	if inPath == "." || inPath == "" {
-		ui.statusLabel.SetText("Error: Please provide a valid source folder.")
-		return
-	}
-	if outPath == "." || outPath == "" {
-		outPath = filepath.Join(inPath, "Output")
-		outputDirEntry.SetText(outPath)
-	}
-
-	// Prevent overwriting source images.
-	absIn, _ := filepath.Abs(inPath)
-	absOut, _ := filepath.Abs(outPath)
-	if absIn == absOut {
-		ui.statusLabel.SetText("Error: Source and destination must be different folders.")
-		return
-	}
-
-	targetWidth, err := strconv.Atoi(widthEntry.Text)
-	if err != nil || targetWidth <= 0 {
+	targetWidth, err := strconv.Atoi(strings.TrimSpace(widthEntry.Text))
+	if err != nil {
 		ui.statusLabel.SetText("Error: Invalid width.")
 		return
 	}
-	targetHeight, err := strconv.Atoi(heightEntry.Text)
-	if err != nil || targetHeight <= 0 {
+	targetHeight, err := strconv.Atoi(strings.TrimSpace(heightEntry.Text))
+	if err != nil {
 		ui.statusLabel.SetText("Error: Invalid height.")
 		return
 	}
-	if targetWidth > maxDimension || targetHeight > maxDimension {
-		ui.statusLabel.SetText(fmt.Sprintf("Error: Dimensions exceed maximum (%dpx).", maxDimension))
+	inPath, outPath, err := validateJob(inputDirEntry.Text, outputDirEntry.Text, targetWidth, targetHeight)
+	if err != nil {
+		ui.statusLabel.SetText("Error: " + err.Error())
 		return
 	}
+	outputDirEntry.SetText(outPath)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	*cancelFn = cancel
@@ -193,42 +178,131 @@ func onStartPressed(
 	ui.progressBar.Show()
 	ui.statusLabel.SetText("Counting images...")
 
+	// Widgets may change only on the main thread: this goroutine goes through fyne.Do.
 	go func() {
-		defer func() {
-			cancel()
-			ui.startButton.Enable()
-			ui.stopButton.Disable()
-			ui.progressBar.Hide()
-		}()
+		defer cancel()
 
 		result, runErr := runProcessing(ctx, classifier, inPath, outPath, targetWidth, targetHeight, func(done, total int) {
 			if total > 0 {
-				ui.progressBar.SetValue(float64(done) / float64(total))
-				ui.statusLabel.SetText(fmt.Sprintf("Processing... %d / %d", done, total))
+				fyne.Do(func() {
+					ui.progressBar.SetValue(float64(done) / float64(total))
+					ui.statusLabel.SetText(fmt.Sprintf("Processing... %d / %d", done, total))
+				})
 			}
 		})
 
-		if ctx.Err() != nil {
-			ui.statusLabel.SetText(fmt.Sprintf("Stopped. Processed %d images.", result.success))
-			return
-		}
-		if runErr != nil {
-			ui.statusLabel.SetText(fmt.Sprintf("Critical error: %v", runErr))
-			return
-		}
+		stopped := ctx.Err() != nil
+		fyne.Do(func() {
+			ui.startButton.Enable()
+			ui.stopButton.Disable()
+			ui.progressBar.Hide()
 
-		ui.statusLabel.SetText(fmt.Sprintf("Done! %d processed, %d errors.", result.success, result.errors))
-		if result.errors > 0 {
-			ui.errorLabel.SetText(fmt.Sprintf("%d image(s) failed — check the terminal for details.", result.errors))
-			ui.errorLabel.Show()
-		}
+			if stopped {
+				ui.statusLabel.SetText(fmt.Sprintf("Stopped. Processed %d images.", result.success))
+				return
+			}
+			if runErr != nil {
+				ui.statusLabel.SetText(fmt.Sprintf("Critical error: %v", runErr))
+				return
+			}
+
+			ui.statusLabel.SetText(fmt.Sprintf("Done! %d processed, %d errors.", result.success, result.errors))
+			if result.errors > 0 {
+				ui.errorLabel.SetText(fmt.Sprintf("%d image(s) failed — check the terminal for details.", result.errors))
+				ui.errorLabel.Show()
+			}
+		})
 	}()
+}
+
+// validateJob checks the inputs shared by the GUI and the CLI. An empty
+// destination becomes an "Output" folder inside the source.
+func validateJob(inPath, outPath string, targetWidth, targetHeight int) (string, string, error) {
+	inPath = filepath.Clean(strings.TrimSpace(inPath))
+	outPath = filepath.Clean(strings.TrimSpace(outPath))
+
+	if info, err := os.Stat(inPath); inPath == "." || err != nil || !info.IsDir() {
+		return "", "", errors.New("Please provide a valid source folder.")
+	}
+	if outPath == "." {
+		outPath = filepath.Join(inPath, "Output")
+	}
+
+	// Prevent overwriting source images.
+	absIn, _ := filepath.Abs(inPath)
+	absOut, _ := filepath.Abs(outPath)
+	if absIn == absOut {
+		return "", "", errors.New("Source and destination must be different folders.")
+	}
+
+	if targetWidth <= 0 {
+		return "", "", errors.New("Invalid width.")
+	}
+	if targetHeight <= 0 {
+		return "", "", errors.New("Invalid height.")
+	}
+	if targetWidth > maxDimension || targetHeight > maxDimension {
+		return "", "", fmt.Errorf("Dimensions exceed maximum (%dpx).", maxDimension)
+	}
+	return inPath, outPath, nil
+}
+
+type cliOptions struct {
+	in, out       string
+	width, height int
+}
+
+func parseArgs(args []string) (cliOptions, error) {
+	var o cliOptions
+	fs := flag.NewFlagSet("framefit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&o.out, "out", "", "destination folder (default: <source>/Output)")
+	fs.IntVar(&o.width, "width", 1280, "target width in pixels")
+	fs.IntVar(&o.height, "height", 800, "target height in pixels")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if fs.NArg() != 1 {
+		return o, errors.New("usage: framefit [-width 1280] [-height 800] [-out <folder>] <source folder>")
+	}
+	o.in = fs.Arg(0)
+	return o, nil
+}
+
+// runCLI processes a folder without the GUI and returns the exit code.
+func runCLI(classifier *pigo.Pigo, args []string, stdout io.Writer) int {
+	o, err := parseArgs(args)
+	if err != nil {
+		fmt.Fprintln(stdout, "Error:", err)
+		return 2
+	}
+	inPath, outPath, err := validateJob(o.in, o.out, o.width, o.height)
+	if err != nil {
+		fmt.Fprintln(stdout, "Error:", err)
+		return 2
+	}
+
+	result, err := runProcessing(context.Background(), classifier, inPath, outPath, o.width, o.height, func(done, total int) {})
+	if err != nil {
+		fmt.Fprintln(stdout, "Critical error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Done! %d processed, %d errors. Output: %s\n", result.success, result.errors, outPath)
+	if result.errors > 0 {
+		return 1
+	}
+	return 0
 }
 
 func main() {
 	classifier, err := initClassifier()
 	if err != nil {
 		log.Fatalf("Error: %v", err)
+	}
+
+	// Any argument means CLI mode; -psn_ is the process serial number old macOS passes to apps opened from Finder.
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-psn_") {
+		os.Exit(runCLI(classifier, os.Args[1:], os.Stdout))
 	}
 
 	myApp := app.NewWithID("com.danielebelfiore.framefit")

@@ -59,6 +59,12 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y gcc libgl1-mesa-dev xorg-dev zip
 
+      # Linux only: the tests are pure Go, the cheapest runner is enough.
+      - name: Test
+        if: runner.os == 'Linux'
+        working-directory: ./src
+        run: go test ./...
+
       - name: Build App
         working-directory: ./src
         run: go run fyne.io/tools/cmd/fyne@latest package -name FrameFit -icon icon.png

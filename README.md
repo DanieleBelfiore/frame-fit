@@ -37,6 +37,18 @@ You don't need to be a developer or install any programming tools to use FrameFi
 6. Set your target **Width** and **Height** in pixels.
 7. Click **Start Processing** and let the magic happen!
 
+### Command line
+
+Any argument skips the window and processes the folder directly (Go required):
+
+```bash
+go run github.com/DanieleBelfiore/frame-fit/src@latest ~/Pictures/frame
+```
+
+* Default size 1280×800, change it with `-width` and `-height`.
+* Output goes to an `Output` folder inside the source, or to `-out <folder>`.
+* Exit code 0 when every image is done, 1 when some failed, 2 for bad arguments.
+
 ---
 
 ## 🛠️ Building from Source (For Developers)

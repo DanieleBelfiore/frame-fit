@@ -1,4 +1,4 @@
-module framefit
+module github.com/DanieleBelfiore/frame-fit/src
 
 go 1.26.1
 
